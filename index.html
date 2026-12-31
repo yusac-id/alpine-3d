@@ -299,9 +299,11 @@ function terrainHeight(x, z) {
   }
 
   // 7) river channel carve (absolute: noise can never lift the bed above water)
-  const w = smoothstep(hw + 4.0, hw - 0.2, rd);
+  //    the source pool under the waterfall is widened into a plunge basin that narrows into the channel
+  const hwP = hw * (1 + 1.1 * (1 - smoothstep(-141, -127, z)));
+  const w = smoothstep(hwP + 4.0, hwP - 0.2, rd);
   if (w > 0) {
-    const bedTarget = lerp(ry - 0.2, ry - 1.0, smoothstep(hw, 0, rd));
+    const bedTarget = lerp(ry - 0.2, ry - 1.0, smoothstep(hwP, 0, rd));
     h = Math.min(h, lerp(h, bedTarget, w));
   }
   // gentle bank shoulder
@@ -674,6 +676,19 @@ setTimeOfDay(_initialTime, true);
 
 window.__alpine = { state, setTimeOfDay, renderer, scene, camera, controls, THREE };
 
+// ---------- camera safety: never let orbiting dip under the terrain or leave the world ----------
+function camKeepAboveGround() {
+  const cp = camera.position, tg = controls.target;
+  tg.x = clamp(tg.x, -85, 120);
+  tg.z = clamp(tg.z, -185, 145);
+  tg.y = clamp(tg.y, Math.max(4, terrainHeight(tg.x, tg.z) + 1.5), 92);
+  cp.x = clamp(cp.x, -186, 186);
+  cp.z = clamp(cp.z, -200, 212);
+  const minY = terrainHeight(cp.x, cp.z) + 3.2;
+  if (cp.y < minY) cp.y = minY;
+  if (cp.y > 250) cp.y = 250;
+}
+
 // ---------- Render loop ----------
 const clock = new THREE.Clock();
 let _frames = 0;
@@ -685,6 +700,7 @@ function animate() {
   state.elapsed += dt;
   for (let i = 0; i < _updaters.length; i++) _updaters[i](state, dt);
   controls.update();
+  camKeepAboveGround();
   renderer.render(scene, camera);
   if (++_frames === 2) document.body.classList.add('ready');
 }
@@ -883,7 +899,8 @@ const wtrRiverGeo = (() => {
   for (let i = 0; i <= segs; i++) {
     const z = lerp(zStart, zEnd, i / segs);
     const rp = riverPoint(z);
-    const half = rp.width * 0.5 * 1.32 + 0.9;
+    const poolW = 1 + 1.1 * (1 - smoothstep(-141, -127, z));
+    const half = rp.width * 0.5 * 1.32 * poolW + 0.9;
     const rapid01 = smoothstep(-55, -138, z);
     for (let j = 0; j <= across; j++) {
       const u = j / across;
@@ -1007,21 +1024,34 @@ const wtrFallsMat = new THREE.ShaderMaterial({
   transparent: true, depthWrite: false, side: THREE.DoubleSide,
 });
 const wtrFallsGeo = (() => {
-  const rows = 26, cols = 8;
+  const rows = 34, cols = 10;
   const cx = riverX(-141);
-  const zLip = -146.2, zBase = -140.1;
-  const yLip = LAKE.surfaceY, yBase = riverPoint(-140.2).y - 0.1;
+  const zStart = -150.4, zLip = -146.5, zBase = -140.3;
+  const yLake = LAKE.surfaceY - 0.06;
+  const yLip = LAKE.surfaceY - 0.40;
+  const yBase = riverPoint(-140.4).y - 0.28;
   const pos = [], uv = [], idx = [];
   for (let i = 0; i <= rows; i++) {
     const t = i / rows;
-    const y = lerp(yLip, yBase, Math.pow(t, 1.12));
-    const z = lerp(zLip, zBase, Math.pow(t, 0.86));
-    const halfW = lerp(1.7, 2.6, t);
-    const bulge = Math.sin(t * Math.PI) * 0.7;
+    let y, z, halfW, bulge;
+    if (t < 0.16) {
+      // spillway tongue: starts hidden under the lake surface, then tips over the lip
+      const s = t / 0.16;
+      z = lerp(zStart, zLip, s);
+      y = lerp(yLake, yLip, s * s);
+      halfW = lerp(3.3, 2.35, s);
+      bulge = 0;
+    } else {
+      const u = (t - 0.16) / 0.84;
+      z = lerp(zLip, zBase, Math.pow(u, 0.86));
+      y = lerp(yLip, yBase, Math.pow(u, 1.12));
+      halfW = lerp(2.35, 2.95, Math.pow(u, 0.7));
+      bulge = Math.sin(u * Math.PI) * 0.55;
+    }
     for (let j = 0; j <= cols; j++) {
-      const u = (j / cols) * 2 - 1;
-      pos.push(cx + u * halfW, y, z + bulge + (1 - u * u) * 0.35);
-      uv.push(u, t);
+      const uu = (j / cols) * 2 - 1;
+      pos.push(cx + uu * halfW, y, z + bulge + (1 - uu * uu) * 0.32 * halfW);
+      uv.push(uu, t);
     }
   }
   for (let i = 0; i < rows; i++) {
@@ -1050,8 +1080,8 @@ const wtrMistData = [];
   const r = mulberry32(7719);
   for (let i = 0; i < WTR_MIST_COUNT; i++) {
     wtrMistData.push({
-      x: wtrFallsCx + (r() - 0.5) * 5.2,
-      z: -140.0 + (r() - 0.5) * 1.8,
+      x: wtrFallsCx + (r() - 0.5) * 6.6,
+      z: -140.2 + (r() - 0.5) * 2.6,
       rise: 2.6 + r() * 4.6,
       swirl: 0.3 + r() * 0.9,
       phase: r(),
@@ -1378,6 +1408,28 @@ function vlgSnowAdd(parent, geo, x, y, z, sx, sy, sz, ry = 0) {
   m.castShadow = false;
   return m;
 }
+// thick snow slab for gable roofs: ridge along local X, eave fascia thickness, gable ends and underside
+const vlgSnowSlabGeo = (() => {
+  const P = {
+    A: [-0.5, 1.0, 0], B: [0.5, 1.0, 0],
+    ST: [-0.5, 0, 0.5], ST2: [0.5, 0, 0.5], NT: [-0.5, 0, -0.5], NT2: [0.5, 0, -0.5],
+    SB: [-0.5, -0.14, 0.5], SB2: [0.5, -0.14, 0.5], NB: [-0.5, -0.14, -0.5], NB2: [0.5, -0.14, -0.5],
+  };
+  const v = [];
+  const tri = (a, b, c) => { v.push(...P[a], ...P[b], ...P[c]); };
+  const quad = (a, b, c, d) => { tri(a, b, c); tri(a, c, d); };
+  quad('ST', 'ST2', 'B', 'A');       // south slope
+  quad('NT2', 'NT', 'A', 'B');       // north slope
+  quad('SB', 'SB2', 'ST2', 'ST');    // south eave fascia
+  quad('NT2', 'NB2', 'NB', 'NT');    // north eave fascia
+  tri('ST2', 'B', 'NT2'); tri('ST2', 'NT2', 'NB2'); tri('ST2', 'NB2', 'SB2');   // +x gable end
+  tri('ST', 'SB', 'NB'); tri('ST', 'NB', 'NT'); tri('ST', 'NT', 'A');           // -x gable end
+  quad('SB2', 'SB', 'NB', 'NB2');    // underside
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(v, 3));
+  g.computeVertexNormals();
+  return g;
+})();
 
 function vlgChalet(x, z, ry, w, d, o = {}) {
   const g = new THREE.Group();
@@ -1391,7 +1443,7 @@ function vlgChalet(x, z, ry, w, d, o = {}) {
   vlgAdd(g, vlgUnitBox, wallMat, 0, baseH + wallH * 0.36, 0, w, wallH * 0.72, d);
   vlgAdd(g, vlgUnitBox, VLG_M.timber, 0, baseH + wallH * 0.82, 0, w + 0.08, wallH * 0.36, d + 0.08);
   vlgAdd(g, vlgGeoRoof, roofMat, 0, wallTop, 0, w + 1.3, rh, d + 1.4);
-  vlgSnowAdd(g, vlgGeoRoof, 0, wallTop + 0.09, 0, w + 1.52, rh + 0.03, d + 1.64);
+  vlgSnowAdd(g, vlgSnowSlabGeo, 0, wallTop + 0.03, 0, w + 1.66, rh + 0.26, d + 1.76);
   // balcony on the front (+z)
   const bz = d / 2, balY = baseH + wallH * 0.72;
   vlgAdd(g, vlgUnitBox, VLG_M.timberDark, 0, balY, bz + 0.42, w + 0.2, 0.12, 0.84);
@@ -1457,7 +1509,7 @@ for (const b of vlgChaletList) vlgChalet(b[0], b[1], b[2], b[3], b[4], b[5]);
   vlgAdd(g, vlgUnitBox, VLG_M.stone, cx, 0.3, czNave, 6.5, 0.6, 10.8);
   vlgAdd(g, vlgUnitBox, VLG_M.church, cx, 2.5, czNave, 6.2, 5.0, 10.5);
   vlgAdd(g, vlgGeoRoof, VLG_M.roof, cx, 5.0, czNave, 11.6, 3.2, 7.6, Math.PI / 2);
-  vlgSnowAdd(g, vlgGeoRoof, cx, 5.09, czNave, 11.82, 3.23, 7.82, Math.PI / 2);
+  vlgSnowAdd(g, vlgSnowSlabGeo, cx, 5.03, czNave, 11.96, 3.46, 7.96, Math.PI / 2);
   vlgAdd(g, vlgUnitBox, VLG_M.stone, cx, 0.4, czTower, 4.2, 0.8, 4.2);
   vlgAdd(g, vlgUnitBox, VLG_M.church, cx, 6.0, czTower, 3.9, 12.0, 3.9);
   const spire = new THREE.Mesh(new THREE.ConeGeometry(3.0, 5.6, 4), VLG_M.roof);
@@ -1465,8 +1517,11 @@ for (const b of vlgChaletList) vlgChalet(b[0], b[1], b[2], b[3], b[4], b[5]);
   spire.rotation.y = Math.PI / 4;
   spire.castShadow = true;
   g.add(spire);
-  const spireSnow = new THREE.Mesh(new THREE.ConeGeometry(3.1, 5.68, 4), vlgSnowCapMat);
-  spireSnow.position.set(cx, 12.0 + 5.68 / 2, czTower);
+  const spireSnow = new THREE.Mesh(mergeGeometries([
+    new THREE.ConeGeometry(3.12, 5.72, 4).translate(0, 2.86, 0),
+    new THREE.ConeGeometry(3.38, 0.9, 4).translate(0, 0.34, 0),
+  ], false), vlgSnowCapMat);
+  spireSnow.position.set(cx, 12.0, czTower);
   spireSnow.rotation.y = Math.PI / 4;
   g.add(spireSnow);
   vlgAdd(g, vlgUnitBox, VLG_M.iron, cx, 12.0 + 5.6 + 0.45, czTower, 0.08, 1.0, 0.08);
@@ -1984,7 +2039,7 @@ const vegBushes = [];
 vegInstanced(vegBushGeo, vegMatTree, vegBushes, true, false);
 
 // --- settled snow caps for pines, broadleaf trees and bushes (shown only while snow has built up)
-const vegSnowMat = new THREE.MeshStandardMaterial({ color: 0xf4f7fc, roughness: 0.9, metalness: 0, flatShading: true, transparent: true, opacity: 0, depthWrite: true });
+const vegSnowMat = vegMakeWind(new THREE.MeshStandardMaterial({ color: 0xf4f7fc, roughness: 0.9, metalness: 0, flatShading: true, transparent: true, opacity: 0, depthWrite: true }), 0.075);
 const vegWhiteItems = (arr) => arr.map(it => ({ x: it.x, y: it.y, z: it.z, ry: it.ry, sx: it.sx, sy: it.sy, sz: it.sz, cr: 1, cg: 1, cb: 1 }));
 const vegPineSnowGeo = mergeGeometries([
   new THREE.ConeGeometry(1.26, 1.72, 7).translate(0, 3.46, 0),
@@ -2172,13 +2227,104 @@ const atmStarsMat = new THREE.PointsMaterial({
   scene.add(p);
 }
 
-// --- moon disc + soft halo (placed opposite the sun each frame)
-const atmMoonMat = new THREE.MeshBasicMaterial({ color: 0xe9f0ff, transparent: true, opacity: 0, depthWrite: false, fog: false });
-const atmMoonGlowMat = new THREE.MeshBasicMaterial({ color: 0xbfd4ff, transparent: true, opacity: 0, depthWrite: false, fog: false });
-const atmMoon = new THREE.Mesh(new THREE.CircleGeometry(42, 28), atmMoonMat);
-const atmMoonGlow = new THREE.Mesh(new THREE.CircleGeometry(95, 28), atmMoonGlowMat);
+// --- textured moon disc + graded halo (placed opposite the sun each frame)
+const atmMoonTex = (() => {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const g = c.getContext('2d');
+  const r = mulberry32(4747);
+  const cx = 128, cy = 128, R = 104;
+  const base = g.createRadialGradient(cx - 26, cy - 30, R * 0.1, cx, cy, R);
+  base.addColorStop(0, '#f6f8ff');
+  base.addColorStop(0.55, '#e2e9f8');
+  base.addColorStop(0.86, '#c3d0ea');
+  base.addColorStop(1, '#9fb0d2');
+  g.save();
+  g.beginPath();
+  g.arc(cx, cy, R, 0, Math.PI * 2);
+  g.clip();
+  g.fillStyle = base;
+  g.fillRect(0, 0, 256, 256);
+  // lunar maria: soft darker plains
+  const marias = [
+    [96, 92, 44, 30, -0.4], [150, 102, 38, 26, 0.3], [118, 146, 42, 30, 0.15],
+    [166, 150, 26, 20, -0.2], [78, 128, 24, 20, 0.5], [138, 70, 20, 14, 0.1],
+  ];
+  for (const m of marias) {
+    g.save();
+    g.translate(m[0], m[1]);
+    g.rotate(m[4]);
+    g.scale(m[2] / m[3], 1);
+    const gr = g.createRadialGradient(0, 0, 2, 0, 0, m[3]);
+    gr.addColorStop(0, 'rgba(112,132,178,0.46)');
+    gr.addColorStop(0.6, 'rgba(112,132,178,0.3)');
+    gr.addColorStop(1, 'rgba(112,132,178,0)');
+    g.fillStyle = gr;
+    g.beginPath();
+    g.arc(0, 0, m[3], 0, Math.PI * 2);
+    g.fill();
+    g.restore();
+  }
+  // craters: small bowls with a light rim on the sunlit upper-left side
+  for (let i = 0; i < 26; i++) {
+    const a = r() * Math.PI * 2, d = Math.sqrt(r()) * (R - 12);
+    const x = cx + Math.cos(a) * d, y = cy + Math.sin(a) * d;
+    const rad = 2 + Math.pow(r(), 1.8) * 7.5;
+    const gr = g.createRadialGradient(x - rad * 0.25, y - rad * 0.25, 0, x, y, rad);
+    gr.addColorStop(0, 'rgba(150,168,205,0.5)');
+    gr.addColorStop(0.75, 'rgba(95,115,160,0.42)');
+    gr.addColorStop(1, 'rgba(95,115,160,0)');
+    g.fillStyle = gr;
+    g.beginPath();
+    g.arc(x, y, rad, 0, Math.PI * 2);
+    g.fill();
+    g.strokeStyle = 'rgba(255,255,255,0.42)';
+    g.lineWidth = 1.2;
+    g.beginPath();
+    g.arc(x, y, rad * 0.95, Math.PI * 0.95, Math.PI * 1.75);
+    g.stroke();
+  }
+  // fine regolith speckle
+  for (let i = 0; i < 700; i++) {
+    const a = r() * Math.PI * 2, d = Math.sqrt(r()) * R;
+    const v = 170 + Math.floor(r() * 80);
+    g.fillStyle = 'rgba(' + v + ',' + v + ',' + v + ',' + (0.06 + r() * 0.1).toFixed(2) + ')';
+    g.fillRect(cx + Math.cos(a) * d, cy + Math.sin(a) * d, 1.4, 1.4);
+  }
+  g.restore();
+  g.strokeStyle = 'rgba(214,226,250,0.5)';
+  g.lineWidth = 1.6;
+  g.beginPath();
+  g.arc(cx, cy, R - 0.6, 0, Math.PI * 2);
+  g.stroke();
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+})();
+const atmMoonGlowTex = (() => {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const g = c.getContext('2d');
+  const gr = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+  gr.addColorStop(0.0, 'rgba(196,214,255,0.50)');
+  gr.addColorStop(0.16, 'rgba(180,202,250,0.34)');
+  gr.addColorStop(0.34, 'rgba(160,188,240,0.17)');
+  gr.addColorStop(0.58, 'rgba(140,172,230,0.06)');
+  gr.addColorStop(1.0, 'rgba(120,150,220,0)');
+  g.fillStyle = gr;
+  g.fillRect(0, 0, 256, 256);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+})();
+const atmMoonMat = new THREE.MeshBasicMaterial({ map: atmMoonTex, transparent: true, opacity: 0, depthWrite: false, fog: false, toneMapped: false });
+const atmMoonGlowMat = new THREE.MeshBasicMaterial({ map: atmMoonGlowTex, transparent: true, opacity: 0, depthWrite: false, fog: false, toneMapped: false, blending: THREE.AdditiveBlending });
+const atmMoon = new THREE.Mesh(new THREE.PlaneGeometry(104, 104), atmMoonMat);
+const atmMoonGlow = new THREE.Mesh(new THREE.PlaneGeometry(520, 520), atmMoonGlowMat);
 atmMoon.frustumCulled = false;
 atmMoonGlow.frustumCulled = false;
+atmMoon.renderOrder = 1;
+atmMoonGlow.renderOrder = 0;
 scene.add(atmMoonGlow);
 scene.add(atmMoon);
 
@@ -2400,8 +2546,8 @@ registerUpdate((s) => {
   atmMoon.lookAt(0, 0, 0);
   atmMoonGlow.lookAt(0, 0, 0);
   const moonVis = smoothstep(0.4, 0.95, nf) * smoothstep(0.02, 0.08, moonEl);
-  atmMoonMat.opacity = 0.95 * moonVis;
-  atmMoonGlowMat.opacity = 0.16 * moonVis;
+  atmMoonMat.opacity = moonVis;
+  atmMoonGlowMat.opacity = 0.85 * moonVis;
   // clouds (all types share the time-of-day tint, keep their own base opacity)
   const cloudTint = 0.74 - 0.6 * nf;
   for (const key in atmCloudMats) {
@@ -2445,11 +2591,11 @@ const VIEW_PRESETS = {
   village:  { label: 'Village',  pos: [22, 44, 92],   tgt: [51, 24, 46] },
   bridge:   { label: 'Bridge',   pos: [2, 29, 68],    tgt: [26, 17.5, 41] },
   lake:     { label: 'Lake',     pos: [-2, 54, -95],  tgt: [-12, 40, -154] },
-  summit:   { label: 'Summit',   pos: [30, 100, 20],  tgt: [-20, 70, -150] },
+  summit:   { label: 'Summit',   pos: [-44, 86, 108], tgt: [34, 24, 24] },
 };
 const _orbV = new THREE.Vector3();
 const _orbSph = new THREE.Spherical();
-const autoOrbit = { on: false, a: 0, dir: 1, speed: 0.14, base: 0, lo: -0.85, hi: 0.85 };
+const autoOrbit = { on: false, a: 0, dir: 1, speed: 0.05, base: 0, lo: -0.85, hi: 0.85 };
 let camTween = null;
 let activeView = 'overview';
 const viewButtons = [];
@@ -2866,6 +3012,67 @@ const _wthGrey = new THREE.Color();
 const _wthTmp = new THREE.Color();
 const WTH_WATER_MATS = [wtrRiverMat, wtrLakeMat];
 const WTH_WET_MATS = ['roof', 'roofRed', 'plaster', 'plasterWarm', 'timber', 'timberDark', 'timberLight', 'stone', 'stoneDark', 'church', 'path'].map(k => ({ m: VLG_M[k], rough: VLG_M[k].roughness, col: VLG_M[k].color.clone() }));
+// rain puddles: glossy rippling sheets that appear on the square, paths and meadow while it rains
+const wthPuddleMat = new THREE.ShaderMaterial({
+  uniforms: { uTime: { value: 0 }, uOpacity: { value: 0 }, uSky: { value: new THREE.Color(0xbcd9ff) }, uFog: { value: new THREE.Color(0xbcd6ea) } },
+  transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+  fragmentShader: [
+    'uniform float uTime; uniform float uOpacity; uniform vec3 uSky; uniform vec3 uFog; varying vec2 vUv;',
+    'void main() {',
+    '  vec2 c = vUv - 0.5;',
+    '  float r = length(c) * 2.0;',
+    '  float edge = smoothstep(1.0, 0.68, r);',
+    '  float ring1 = sin(r * 11.0 - uTime * 3.2) * 0.5 + 0.5;',
+    '  float ring2 = sin(r * 17.0 - uTime * 4.3 + 1.7) * 0.5 + 0.5;',
+    '  float rip = ring1 * ring2 * smoothstep(0.95, 0.3, r) * 0.6;',
+    '  vec3 base = mix(uFog, uSky, 0.45) * 0.68;',
+    '  vec3 col = base + uSky * rip * 0.32 + uSky * 0.10 * smoothstep(0.55, 0.05, r);',
+    '  gl_FragColor = vec4(col, edge * uOpacity);',
+    '}',
+  ].join('\n'),
+});
+wthPuddleMat.visible = false;
+const wthPuddleGeo = new THREE.CircleGeometry(1, 28);
+wthPuddleGeo.rotateX(-Math.PI / 2);
+const wthPuddleDefs = [
+  [47.6, 43.6, 1.5, 0.95], [51.9, 46.4, 1.1, 0.8], [49.4, 47.6, 0.8, 0.6],
+  [36.3, 42.2, 0.95, 0.6], [42.9, 43.9, 0.8, 0.5], [56.6, 52.4, 1.0, 0.7],
+  [5.2, 39.4, 0.9, 0.55], [29.5, 33.0, 1.3, 0.8],
+  [67.0, 61.5, 1.2, 0.75], [-6.0, 52.0, 1.4, 0.85], [24.0, 74.0, 1.2, 0.7],
+];
+for (const p of wthPuddleDefs) {
+  const m = new THREE.Mesh(wthPuddleGeo, wthPuddleMat);
+  m.position.set(p[0], terrainHeight(p[0], p[1]) + 0.12, p[1]);
+  m.scale.set(p[2], 1, p[3]);
+  m.renderOrder = 1;
+  scene.add(m);
+}
+
+// subtle glossy sky reflection on wet surfaces (procedural equirect environment, driven by wetness)
+const wthEnvTex = (() => {
+  const c = document.createElement('canvas');
+  c.width = 256; c.height = 128;
+  const g = c.getContext('2d');
+  const gr = g.createLinearGradient(0, 0, 0, 128);
+  gr.addColorStop(0.0, '#eef3f8');
+  gr.addColorStop(0.3, '#c9d8e8');
+  gr.addColorStop(0.48, '#aebccb');
+  gr.addColorStop(0.52, '#5f6f5f');
+  gr.addColorStop(0.75, '#3c4a3f');
+  gr.addColorStop(1.0, '#2a3330');
+  g.fillStyle = gr;
+  g.fillRect(0, 0, 256, 128);
+  const t = new THREE.CanvasTexture(c);
+  t.mapping = THREE.EquirectangularReflectionMapping;
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+})();
+const wthWetSurfaces = WTH_WET_MATS.map(e => e.m).concat([terrain.material, vegMatSolid]);
+for (const m of wthWetSurfaces) {
+  m.envMap = wthEnvTex;
+  m.envMapIntensity = 0;
+}
 
 // rain streak sprite (thin vertical soft line)
 const wthRainTex = (() => {
@@ -3053,13 +3260,22 @@ registerUpdate((s) => {
   const wet = wthState.wet;
   for (let i = 0; i < WTH_WET_MATS.length; i++) {
     const e = WTH_WET_MATS[i];
-    e.m.roughness = e.rough * (1 - 0.55 * wet);
-    e.m.color.copy(e.col).multiplyScalar(1 - 0.24 * wet);
+    e.m.roughness = e.rough * (1 - 0.72 * wet);
+    e.m.color.copy(e.col).multiplyScalar(1 - 0.34 * wet);
   }
-  terrain.material.roughness = 1 - 0.32 * wet;
-  terrain.material.color.setRGB(1 - 0.16 * wet, 1 - 0.14 * wet, 1 - 0.12 * wet);
-  vegMatSolid.roughness = 0.95 - 0.45 * wet;
-  vegMatSolid.color.setRGB(1 - 0.2 * wet, 1 - 0.2 * wet, 1 - 0.19 * wet);
+  terrain.material.roughness = 1 - 0.45 * wet;
+  terrain.material.color.setRGB(1 - 0.24 * wet, 1 - 0.22 * wet, 1 - 0.19 * wet);
+  vegMatSolid.roughness = 0.95 - 0.6 * wet;
+  vegMatSolid.color.setRGB(1 - 0.28 * wet, 1 - 0.28 * wet, 1 - 0.27 * wet);
+  // puddles appear with wetness and ripple in the rain
+  wthPuddleMat.visible = wet > 0.02;
+  wthPuddleMat.uniforms.uOpacity.value = Math.min(1, wet * 1.15);
+  wthPuddleMat.uniforms.uTime.value = t;
+  if (env.hemiSky) wthPuddleMat.uniforms.uSky.value.copy(env.hemiSky);
+  wthPuddleMat.uniforms.uFog.value.copy(scene.fog.color);
+  // sky-reflection sheen on wet surfaces (fades back at night)
+  const envI = wet * (0.95 - 0.6 * nf);
+  for (let i = 0; i < wthWetSurfaces.length; i++) wthWetSurfaces[i].envMapIntensity = envI;
 });
 
 // ---- UI wiring, keyboard (W cycles), URL param ?weather=
@@ -3083,6 +3299,152 @@ registerUpdate((s) => {
   const wq = new URLSearchParams(location.search).get('weather');
   setWeather(wq === 'rain' || wq === 'snow' ? wq : 'clear', true);
 }
+// >>> ANIMALS SECTION <<<
+// ---------------------------------------------------------------------------
+// ANIMALS — grazing alpine cows (bell + cream patches), a sheep flock, ducks on the lake
+// ---------------------------------------------------------------------------
+const aniM = (color) => new THREE.MeshStandardMaterial({ color, roughness: 0.9, metalness: 0, flatShading: true });
+const ANI = {
+  brown: aniM(0x7a4a2b), tan: aniM(0xa9744a), dark: aniM(0x4a3423),
+  white: aniM(0xf0e9dc), cream: aniM(0xf4efe3), face: aniM(0x2f2b28),
+  snout: aniM(0xd8a597), horn: aniM(0xe6dcc3), bell: aniM(0xd9a441), collar: aniM(0xa8352e),
+  beak: aniM(0xe08a2e),
+};
+const aniPlace = (obj, x, z, ry, dy = 0) => {
+  obj.position.set(x, terrainHeight(x, z) + dy, z);
+  obj.rotation.y = ry;
+  scene.add(obj);
+  return obj;
+};
+function aniPart(parent, geo, mat, x, y, z, sx = 1, sy = 1, sz = 1) {
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(x, y, z);
+  m.scale.set(sx, sy, sz);
+  m.castShadow = true;
+  parent.add(m);
+  return m;
+}
+
+// --- alpine cows grazing in the fenced pasture and on the meadow
+const aniCows = [];
+function aniMakeCow(fur, patch) {
+  const g = new THREE.Group();
+  const B = vlgUnitBox;
+  aniPart(g, B, fur, 0, 0.98, 0, 1.5, 0.78, 0.62);
+  aniPart(g, B, patch, 0.18, 1.02, 0.315, 0.5, 0.5, 0.02);
+  aniPart(g, B, patch, -0.35, 0.94, -0.315, 0.42, 0.44, 0.02);
+  aniPart(g, B, patch, 0.1, 1.38, 0.0, 0.42, 0.03, 0.56);
+  for (const sx of [0.5, -0.5]) for (const sz of [0.21, -0.21]) {
+    aniPart(g, B, fur, sx, 0.33, sz, 0.16, 0.62, 0.16);
+    aniPart(g, B, ANI.dark, sx, 0.06, sz, 0.18, 0.12, 0.18);
+  }
+  const head = new THREE.Group();
+  head.position.set(0.78, 1.16, 0);
+  g.add(head);
+  aniPart(head, B, ANI.collar, 0.03, 0.0, 0, 0.1, 0.42, 0.5);
+  aniPart(head, B, ANI.bell, 0.1, -0.3, 0, 0.12, 0.14, 0.12);
+  aniPart(head, B, fur, 0.26, 0.06, 0, 0.44, 0.38, 0.34);
+  aniPart(head, B, patch, 0.3, 0.2, 0, 0.22, 0.12, 0.3);
+  aniPart(head, B, ANI.snout, 0.54, -0.02, 0, 0.16, 0.24, 0.28);
+  aniPart(head, B, ANI.horn, 0.16, 0.26, 0.16, 0.07, 0.18, 0.07);
+  aniPart(head, B, ANI.horn, 0.16, 0.26, -0.16, 0.07, 0.18, 0.07);
+  aniPart(head, B, fur, 0.14, 0.12, 0.22, 0.1, 0.08, 0.18);
+  aniPart(head, B, fur, 0.14, 0.12, -0.22, 0.1, 0.08, 0.18);
+  const tail = new THREE.Group();
+  tail.position.set(-0.76, 1.16, 0);
+  g.add(tail);
+  aniPart(tail, B, fur, -0.02, -0.26, 0, 0.06, 0.52, 0.06);
+  aniPart(tail, B, ANI.dark, -0.02, -0.52, 0, 0.09, 0.14, 0.09);
+  return { g, head, tail };
+}
+{
+  const defs = [
+    [65.2, 57.4, -0.35, ANI.brown, ANI.white, 1.0],
+    [67.4, 56.2, 2.4, ANI.tan, ANI.white, 0.92],
+    [64.1, 56.1, 0.95, ANI.brown, ANI.cream, 1.06],
+    [38.4, 24.4, 2.3, ANI.tan, ANI.cream, 0.95],
+    [34.8, 27.6, 0.4, ANI.brown, ANI.white, 1.02],
+  ];
+  for (const d of defs) {
+    const c = aniMakeCow(d[3], d[4]);
+    c.g.scale.setScalar(d[5]);
+    aniPlace(c.g, d[0], d[1], d[2]);
+    aniCows.push({ ...c, ph: d[0] * 0.7 + d[1] * 0.3 });
+  }
+}
+
+// --- sheep flock grazing on the village meadow
+const aniSheep = [];
+const aniFluff = new THREE.IcosahedronGeometry(1, 0);
+function aniMakeSheep() {
+  const g = new THREE.Group();
+  aniPart(g, aniFluff, ANI.cream, 0, 0.62, 0, 0.5, 0.4, 0.38);
+  aniPart(g, aniFluff, ANI.cream, -0.24, 0.7, 0.06, 0.3, 0.26, 0.28);
+  for (const sx of [0.24, -0.24]) for (const sz of [0.15, -0.15]) {
+    aniPart(g, vlgUnitBox, ANI.face, sx, 0.18, sz, 0.07, 0.36, 0.07);
+  }
+  const head = new THREE.Group();
+  head.position.set(0.46, 0.7, 0);
+  g.add(head);
+  aniPart(head, aniFluff, ANI.cream, -0.04, 0.08, 0, 0.15, 0.12, 0.14);
+  aniPart(head, vlgUnitBox, ANI.face, 0.08, -0.02, 0, 0.22, 0.22, 0.2);
+  aniPart(head, vlgUnitBox, ANI.face, 0.02, 0.04, 0.17, 0.08, 0.06, 0.14);
+  aniPart(head, vlgUnitBox, ANI.face, 0.02, 0.04, -0.17, 0.08, 0.06, 0.14);
+  return { g, head };
+}
+{
+  const defs = [
+    [35.5, 57.5, 0.6, 1.0], [37.2, 59.4, 2.9, 0.92], [33.2, 55.6, -0.8, 1.08],
+    [36.6, 54.0, 1.7, 0.96], [31.6, 58.6, 0.2, 1.02], [34.2, 61.2, 2.2, 0.9], [30.6, 54.6, -1.4, 1.05],
+  ];
+  for (const d of defs) {
+    const sh = aniMakeSheep();
+    sh.g.scale.setScalar(d[3]);
+    aniPlace(sh.g, d[0], d[1], d[2]);
+    aniSheep.push({ ...sh, ph: d[0] * 1.3 + d[1] * 0.5 });
+  }
+}
+
+// --- ducks gliding across the lake
+const aniDucks = [];
+function aniMakeDuck(bodyMat) {
+  const g = new THREE.Group();
+  aniPart(g, aniFluff, bodyMat, 0, 0.12, 0, 0.24, 0.16, 0.17);
+  aniPart(g, aniFluff, bodyMat, 0.14, 0.26, 0, 0.11, 0.11, 0.1);
+  aniPart(g, vlgUnitBox, ANI.beak, 0.27, 0.24, 0, 0.12, 0.05, 0.07);
+  aniPart(g, vlgUnitBox, ANI.dark, -0.2, 0.17, 0, 0.1, 0.06, 0.12);
+  return g;
+}
+{
+  const defs = [[0.0, 0.5, ANI.white], [2.2, 0.42, ANI.tan], [4.1, 0.55, ANI.cream]];
+  for (const d of defs) {
+    const g = aniMakeDuck(d[2]);
+    scene.add(g);
+    aniDucks.push({ g, a0: d[0], r: d[1], ph: d[0] });
+  }
+}
+
+registerUpdate((s) => {
+  const t = s.elapsed;
+  for (let i = 0; i < aniCows.length; i++) {
+    const c = aniCows[i];
+    c.head.rotation.z = -0.42 + Math.sin(t * 0.55 + c.ph) * 0.22 - 0.08 * Math.max(0, Math.sin(t * 0.16 + c.ph * 2));
+    c.tail.rotation.x = Math.sin(t * 2.1 + c.ph) * 0.35;
+  }
+  for (let i = 0; i < aniSheep.length; i++) {
+    const sh = aniSheep[i];
+    sh.head.rotation.z = -0.35 + Math.sin(t * 0.8 + sh.ph) * 0.2;
+  }
+  for (let i = 0; i < aniDucks.length; i++) {
+    const d = aniDucks[i];
+    const a = d.a0 + t * 0.045;
+    const x = LAKE.x + Math.cos(a) * LAKE.rx * d.r;
+    const z = LAKE.z + Math.sin(a) * LAKE.rz * d.r;
+    d.g.position.set(x, LAKE.surfaceY + 0.03 + Math.sin(t * 1.7 + d.ph) * 0.02, z);
+    d.g.rotation.y = Math.atan2(-Math.sin(a) * LAKE.rx, Math.cos(a) * LAKE.rz);
+    d.g.rotation.z = Math.sin(t * 1.3 + d.ph) * 0.05;
+  }
+});
 </script>
 </body>
 </html>
