@@ -146,6 +146,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { Sky } from 'three/addons/objects/Sky.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 
 // ===== SHARED WORLD API =====
 const WORLD = { size: 440, half: 220, snowLine: 46, exclusions: [] };
@@ -701,10 +702,12 @@ function animate() {
   for (let i = 0; i < _updaters.length; i++) _updaters[i](state, dt);
   controls.update();
   camKeepAboveGround();
+  if (!wtrEnvCaptured) { wtrEnvCaptured = true; wtrCaptureEnv(); }
+  wtrRenderReflection();
   renderer.render(scene, camera);
   if (++_frames === 2) document.body.classList.add('ready');
 }
-animate();
+requestAnimationFrame(animate);
 
 // ---------- Resize ----------
 window.addEventListener('resize', () => {
@@ -718,6 +721,56 @@ window.addEventListener('resize', () => {
 // WATER — glacial river ribbon, alpine lake, waterfall and mist (procedural)
 // ---------------------------------------------------------------------------
 const WTR_WHITE = new THREE.Color(1, 1, 1);
+
+// --- reflection resources: planar mirror target for the lake + static environment cube for the river
+const wtrReflRT = new THREE.WebGLRenderTarget(1024, 512, { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: true, stencilBuffer: false });
+const wtrEnvRT = new THREE.WebGLCubeRenderTarget(256, { generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
+const wtrCubeCam = new THREE.CubeCamera(0.5, 6000, wtrEnvRT);
+wtrCubeCam.position.set(16, 14, 66);
+scene.add(wtrCubeCam);
+const wtrReflCam = new THREE.PerspectiveCamera();
+const wtrReflMatrix = new THREE.Matrix4();
+const wtrReflClip = new THREE.Plane(new THREE.Vector3(0, 1, 0), -(LAKE.surfaceY - 0.05));
+const _wtrRV = new THREE.Vector3(), _wtrRTV = new THREE.Vector3();
+let wtrEnvCaptured = false;
+const wtrReflSkip = [];
+function wtrCaptureEnv() {
+  const vis = [];
+  for (const o of wtrReflSkip) { vis.push(o.visible); o.visible = false; }
+  wtrCubeCam.update(renderer, scene);
+  for (let i = 0; i < wtrReflSkip.length; i++) wtrReflSkip[i].visible = vis[i];
+}
+function wtrRenderReflection() {
+  // mirror the camera across the lake plane and render the scene into the reflection target
+  _wtrRV.copy(camera.position);
+  wtrReflCam.position.set(_wtrRV.x, 2 * LAKE.surfaceY - _wtrRV.y, _wtrRV.z);
+  _wtrRTV.copy(controls.target);
+  _wtrRTV.y = 2 * LAKE.surfaceY - _wtrRTV.y;
+  wtrReflCam.up.set(0, -1, 0);
+  wtrReflCam.lookAt(_wtrRTV);
+  wtrReflCam.projectionMatrix.copy(camera.projectionMatrix);
+  wtrReflCam.projectionMatrixInverse.copy(camera.projectionMatrixInverse);
+  wtrReflCam.updateMatrixWorld();
+  wtrReflMatrix.set(
+    0.5, 0.0, 0.0, 0.5,
+    0.0, 0.5, 0.0, 0.5,
+    0.0, 0.0, 0.5, 0.5,
+    0.0, 0.0, 0.0, 1.0
+  );
+  wtrReflMatrix.multiply(wtrReflCam.projectionMatrix);
+  wtrReflMatrix.multiply(wtrReflCam.matrixWorldInverse);
+  const vis = [];
+  for (const o of wtrReflSkip) { vis.push(o.visible); o.visible = false; }
+  const oldClip = renderer.clippingPlanes;
+  renderer.clippingPlanes = [wtrReflClip];
+  const oldTarget = renderer.getRenderTarget();
+  renderer.setRenderTarget(wtrReflRT);
+  renderer.clear();
+  renderer.render(scene, wtrReflCam);
+  renderer.setRenderTarget(oldTarget);
+  renderer.clippingPlanes = oldClip;
+  for (let i = 0; i < wtrReflSkip.length; i++) wtrReflSkip[i].visible = vis[i];
+}
 
 const wtrDotTex = (() => {
   const c = document.createElement('canvas');
@@ -735,6 +788,7 @@ const wtrDotTex = (() => {
 const WTR_VERT = `
 uniform float uTime;
 uniform float uWaveAmp;
+uniform mat4 uReflMatrix;
 attribute float aEdge;
 attribute float aRapid;
 varying vec3 vWorld;
@@ -742,6 +796,7 @@ varying vec2 vUv;
 varying float vEdge;
 varying float vRapid;
 varying float vFogDepth;
+varying vec4 vReflCoord;
 void main() {
   vUv = uv;
   vEdge = aEdge;
@@ -752,6 +807,7 @@ void main() {
   p.y += w * uWaveAmp;
   vec4 wp = modelMatrix * vec4(p, 1.0);
   vWorld = wp.xyz;
+  vReflCoord = uReflMatrix * vec4(wp.xyz, 1.0);
   vec4 mv = viewMatrix * wp;
   vFogDepth = -mv.z;
   gl_Position = projectionMatrix * mv;
@@ -774,6 +830,10 @@ uniform vec3 uSky;
 uniform vec3 uSunColor;
 uniform vec3 uFogColor;
 uniform vec3 uSunDir;
+uniform sampler2D uRefl;
+uniform samplerCube uEnv;
+uniform float uReflMode;
+varying vec4 vReflCoord;
 varying vec3 vWorld;
 varying vec2 vUv;
 varying float vEdge;
@@ -824,10 +884,22 @@ void main() {
   // subsurface turquoise glow in shallow ripples
   base += uShallow * 0.10 * smoothstep(0.55, 0.9, nB) * (0.4 + 0.6 * shore);
 
-  // sky reflection (Schlick-style fresnel)
+  // reflection: real planar mirror on the lake, static environment cube on the river, fresnel weighted
   float ndv = max(dot(N, V), 0.0);
-  float fres = pow(1.0 - ndv, 4.0);
-  vec3 col = mix(base, uSky * 0.92, clamp(fres * 0.9 + 0.06, 0.0, 0.85));
+  float fw = clamp((1.0 - ndv) * (1.0 - ndv) * 1.3 + 0.12, 0.0, 0.9);
+  vec3 skyCol = uSky * 0.92;
+  vec3 refl = skyCol;
+  if (uReflMode > 1.5) {
+    vec3 R = reflect(-V, N);
+    vec3 env = textureCube(uEnv, R).rgb;
+    refl = mix(skyCol, env, 0.88) * 0.86;
+  } else if (uReflMode > 0.5) {
+    vec2 ruv = vReflCoord.xy / max(vReflCoord.w, 0.0001);
+    ruv += N.xz * 0.05;
+    ruv = clamp(ruv, vec2(0.004), vec2(0.996));
+    refl = texture2D(uRefl, ruv).rgb * 0.92;
+  }
+  vec3 col = mix(base, refl, fw);
 
   // sun: broad sheen + sharp glittering sparkles
   vec3 H = normalize(uSunDir + V);
@@ -878,6 +950,10 @@ function makeWaterMaterial(o) {
       uSunColor: { value: new THREE.Color(0xfff4e0) },
       uFogColor: { value: new THREE.Color(0xbcd6ea) },
       uSunDir: { value: new THREE.Vector3(0.3, 0.8, 0.3).normalize() },
+      uReflMode: { value: o.refl || 0 },
+      uRefl: { value: wtrReflRT.texture },
+      uReflMatrix: { value: wtrReflMatrix },
+      uEnv: { value: wtrEnvRT.texture },
     },
     side: THREE.DoubleSide,
     transparent: true,
@@ -889,7 +965,7 @@ function makeWaterMaterial(o) {
 
 // --- river ribbon (follows riverX / riverY / riverWidth; edges tuck under the banks)
 const wtrRiverMat = makeWaterMaterial({
-  deep: 0x0b5d7a, shallow: 0x63c9c3, waveAmp: 0.05, speed: 0.36, sparkle: 1.0,
+  deep: 0x0b5d7a, shallow: 0x63c9c3, waveAmp: 0.05, speed: 0.36, sparkle: 1.0, refl: 2,
   scale: [0.30, 0.085], flow: [0.0, -1.0], foamBand: [0.60, 0.86],
 });
 const wtrRiverGeo = (() => {
@@ -930,7 +1006,7 @@ scene.add(wtrRiver);
 
 // --- alpine lake (elliptical disc sitting in the carved bowl)
 const wtrLakeMat = makeWaterMaterial({
-  deep: 0x0a4c6d, shallow: 0x52b6bb, waveAmp: 0.035, speed: 0.15, sparkle: 0.85,
+  deep: 0x0a4c6d, shallow: 0x52b6bb, waveAmp: 0.035, speed: 0.15, sparkle: 0.85, refl: 1,
   scale: [0.13, 0.13], flow: [0.85, -0.55], foamBand: [0.86, 1.0],
 });
 const wtrLakeGeo = (() => {
@@ -1105,6 +1181,7 @@ const wtrMist = new THREE.Points(wtrMistGeo, wtrMistMat);
 wtrMist.frustumCulled = false;
 wtrMist.renderOrder = 3;
 scene.add(wtrMist);
+wtrReflSkip.push(wtrRiver, wtrLake, wtrFalls, wtrMist);
 
 // --- per-frame sync with the time-of-day environment + animation
 const _wtrTint = new THREE.Color();
@@ -1329,6 +1406,66 @@ const vlgTexStucco = vlgCanvasTex(256, 2, 2, vlgDrawStucco);
 const vlgTexPlanks = vlgCanvasTex(256, 2, 2, vlgDrawPlanks);
 const vlgTexStone = vlgCanvasTex(256, 2, 2, vlgDrawStone);
 const vlgTexRoof = vlgCanvasTex(256, 4, 4, vlgDrawShingles);
+// cobblestone paving for the village square
+const vlgTexPlaza = vlgCanvasTex(256, 3.2, 3.2, (g, w, h) => {
+  const r = mulberry32(2525);
+  g.fillStyle = '#6f6759';
+  g.fillRect(0, 0, w, h);
+  const rows = 6, cols = 5, rh = h / rows, cw = w / cols;
+  const block = (x, y, bw, bh, v, warm) => {
+    g.fillStyle = 'rgb(' + v + ',' + (v - 6 - warm) + ',' + (v - 16 - warm) + ')';
+    const rx = x + 2, ry = y + 2, rr = 5;
+    g.beginPath();
+    g.moveTo(rx + rr, ry);
+    g.lineTo(rx + bw - rr, ry); g.quadraticCurveTo(rx + bw, ry, rx + bw, ry + rr);
+    g.lineTo(rx + bw, ry + bh - rr); g.quadraticCurveTo(rx + bw, ry + bh, rx + bw - rr, ry + bh);
+    g.lineTo(rx + rr, ry + bh); g.quadraticCurveTo(rx, ry + bh, rx, ry + bh - rr);
+    g.lineTo(rx, ry + rr); g.quadraticCurveTo(rx, ry, rx + rr, ry);
+    g.closePath();
+    g.fill();
+    g.fillStyle = 'rgba(255,255,255,0.10)';
+    g.fillRect(rx + 3, ry + 2, bw - 6, 2.5);
+    g.fillStyle = 'rgba(0,0,0,0.14)';
+    g.fillRect(rx + 3, ry + bh - 4, bw - 6, 3);
+  };
+  for (let row = 0; row < rows; row++) {
+    const off = (row % 2) * cw * 0.5;
+    for (let col = -1; col < cols; col++) {
+      const v = 196 + Math.floor(r() * 40);
+      const warm = Math.floor(r() * 12);
+      const bw = cw - 3 - r() * 2, bh = rh - 3 - r() * 2;
+      const jx = (r() - 0.5) * 3, jy = (r() - 0.5) * 2;
+      const x = col * cw + off + jx, y = row * rh + jy;
+      for (const ox of [-w, 0, w]) block(x + ox, y, bw, bh, v, warm);
+    }
+  }
+  for (let i = 0; i < 600; i++) {
+    const v = 140 + Math.floor(r() * 90);
+    g.fillStyle = 'rgba(' + v + ',' + v + ',' + v + ',0.15)';
+    g.fillRect(r() * w, r() * h, 1 + r() * 1.6, 1 + r() * 1.6);
+  }
+});
+// fine gravel for the village paths
+const vlgTexGravel = vlgCanvasTex(128, 1, 1, (g, w, h) => {
+  const r = mulberry32(2626);
+  g.fillStyle = '#d9d2c4';
+  g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 900; i++) {
+    const x = r() * w, y = r() * h, sx = 1 + r() * 2.6, sy = 1 + r() * 2.0;
+    const v = 150 + Math.floor(r() * 100);
+    const warm = Math.floor(r() * 14);
+    g.fillStyle = 'rgba(' + v + ',' + (v - 4 - warm) + ',' + (v - 12 - warm) + ',' + (0.25 + r() * 0.3).toFixed(2) + ')';
+    for (const ox of [-w, 0, w]) for (const oy of [-h, 0, h]) g.fillRect(x + ox, y + oy, sx, sy);
+  }
+  for (let i = 0; i < 140; i++) {
+    const v = 120 + Math.floor(r() * 50);
+    g.fillStyle = 'rgba(' + v + ',' + v + ',' + v + ',0.3)';
+    const x = r() * w, y = r() * h, rad = 1.2 + r() * 2.4;
+    for (const ox of [-w, 0, w]) for (const oy of [-h, 0, h]) {
+      g.beginPath(); g.arc(x + ox, y + oy, rad, 0, Math.PI * 2); g.fill();
+    }
+  }
+});
 
 const VLG_M = {
   plaster: vlgMat(0xf5ead6, { rough: 0.95, map: vlgTexStucco }),
@@ -1345,7 +1482,8 @@ const VLG_M = {
   lamp: vlgMat(0xfff0cf, { rough: 0.4, emissive: 0xffc66e, ei: 0.15 }),
   iron: vlgMat(0x2d2f33, { rough: 0.6, metal: 0.4 }),
   clock: vlgMat(0xf3e8cf, { rough: 0.5, emissive: 0xffe6b0, ei: 0.12 }),
-  path: vlgMat(0xb3a487, { rough: 1 }),
+  path: vlgMat(0xcfc2aa, { rough: 1, map: vlgTexGravel }),
+  plaza: vlgMat(0xd2c6b0, { rough: 0.95, map: vlgTexPlaza }),
   water: vlgMat(0x3aa4b4, { rough: 0.2, metal: 0.1, emissive: 0x0c3b44, ei: 0.35 }),
   flowerA: vlgMat(0xd6505c, { rough: 0.8 }),
   flowerB: vlgMat(0xf2a0b5, { rough: 0.8 }),
@@ -1386,6 +1524,8 @@ function vlgAdd(parent, geo, mat, x, y, z, sx = 1, sy = 1, sz = 1, ry = 0) {
 }
 
 const _vlgUp = new THREE.Vector3(0, 1, 0);
+const _vlgM = new THREE.Matrix4();
+const _vlgX = new THREE.Vector3(), _vlgY = new THREE.Vector3(), _vlgZ = new THREE.Vector3();
 function vlgBeam(p1, p2, w, h, mat, parent) {
   const dir = new THREE.Vector3().subVectors(p2, p1);
   const len = dir.length();
@@ -1393,7 +1533,14 @@ function vlgBeam(p1, p2, w, h, mat, parent) {
   const m = new THREE.Mesh(vlgUnitBox, mat);
   m.scale.set(w, len, h);
   m.position.copy(p1).addScaledVector(dir, 0.5);
-  m.quaternion.setFromUnitVectors(_vlgUp, dir.normalize());
+  // explicit orthonormal basis: beam axis along local Y, width (w) kept horizontal, thickness (h) vertical
+  _vlgY.copy(dir).normalize();
+  _vlgX.crossVectors(_vlgY, _vlgUp);
+  if (_vlgX.lengthSq() < 0.01) _vlgX.set(1, 0, 0);
+  _vlgX.normalize();
+  _vlgZ.crossVectors(_vlgX, _vlgY).normalize();
+  _vlgM.makeBasis(_vlgX, _vlgY, _vlgZ);
+  m.quaternion.setFromRotationMatrix(_vlgM);
   m.castShadow = true;
   m.receiveShadow = true;
   parent.add(m);
@@ -1552,8 +1699,9 @@ for (const b of vlgChaletList) vlgChalet(b[0], b[1], b[2], b[3], b[4], b[5]);
 {
   const bp = riverPoint(VILLAGE.bridgeZ);
   const zB = VILLAGE.bridgeZ;
-  const xE = bp.x + bp.nx * 14.3, zE = zB + bp.nz * 14.3;
-  const xW = bp.x - bp.nx * 8.0, zW = zB - bp.nz * 8.0;
+  const halfSpan = bp.width * 0.5 + 3.7;
+  const xE = bp.x + bp.nx * halfSpan, zE = zB + bp.nz * halfSpan;
+  const xW = bp.x - bp.nx * halfSpan, zW = zB - bp.nz * halfSpan;
   const yW = terrainHeight(xW, zW) + 0.04, yE = terrainHeight(xE, zE) + 0.04;
   const bdx = xE - xW, bdz = zE - zW;
   const bl = Math.hypot(bdx, bdz);
@@ -1598,10 +1746,12 @@ for (const b of vlgChaletList) vlgChalet(b[0], b[1], b[2], b[3], b[4], b[5]);
 // --- gravel paths (ribbons hugging the terrain) + village square + fountain
 function vlgPath(points, width = 1.5) {
   const half = width / 2;
-  const pos = [], idx = [];
+  const pos = [], uvs = [], idx = [];
+  let dist = 0;
   for (let i = 0; i < points.length; i++) {
     const p = points[i];
     const a = points[Math.max(0, i - 1)], b = points[Math.min(points.length - 1, i + 1)];
+    if (i > 0) dist += Math.hypot(p[0] - points[i - 1][0], p[1] - points[i - 1][1]);
     let dx = b[0] - a[0], dz = b[1] - a[1];
     const l = Math.hypot(dx, dz) || 1;
     dx /= l; dz /= l;
@@ -1609,6 +1759,7 @@ function vlgPath(points, width = 1.5) {
     for (const sgn of [-1, 1]) {
       const vx = p[0] + px * half * sgn, vz = p[1] + pz * half * sgn;
       pos.push(vx, terrainHeight(vx, vz) + 0.08, vz);
+      uvs.push(sgn < 0 ? 0 : 1, dist * 0.55);
     }
   }
   for (let i = 0; i < points.length - 1; i++) {
@@ -1617,6 +1768,7 @@ function vlgPath(points, width = 1.5) {
   }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
   g.setIndex(idx);
   g.computeVertexNormals();
   const m = new THREE.Mesh(g, VLG_M.path);
@@ -1624,8 +1776,9 @@ function vlgPath(points, width = 1.5) {
   scene.add(m);
   return m;
 }
+
 const vlgPathList = [
-  [[30.2, 40.6], [36.5, 42.0], [43.5, 43.9], [47.0, 44.6]],
+  [[21.9, 40.25], [26.0, 40.8], [30.4, 41.5], [36.5, 42.0], [43.5, 43.9], [47.0, 44.6]],
   [[51.5, 44.0], [55.0, 42.2], [57.6, 41.4]],
   [[46.5, 43.0], [43.0, 41.0], [41.3, 39.6]],
   [[45.6, 44.5], [42.6, 48.0], [41.6, 50.2]],
@@ -1634,12 +1787,12 @@ const vlgPathList = [
   [[55.6, 46.4], [60.0, 47.4], [62.8, 48.6]],
   [[54.3, 43.2], [59.0, 42.4], [62.0, 40.6]],
   [[47.2, 41.6], [46.6, 37.5], [46.0, 34.2]],
-  [[7.8, 39.9], [4.5, 39.2], [1.5, 38.8]],
+  [[9.35, 39.85], [4.5, 39.2], [1.5, 38.8]],
 ];
 for (const pl of vlgPathList) vlgPath(pl, 1.5);
 
 {
-  const sq = new THREE.Mesh(new THREE.CircleGeometry(6.2, 36), VLG_M.path);
+  const sq = new THREE.Mesh(new THREE.CircleGeometry(6.2, 36), VLG_M.plaza);
   sq.rotation.x = -Math.PI / 2;
   sq.position.set(50, VILLAGE.padY + 0.05, 45);
   sq.receiveShadow = true;
@@ -3011,7 +3164,7 @@ const _wthWhite = new THREE.Color(1, 1, 1);
 const _wthGrey = new THREE.Color();
 const _wthTmp = new THREE.Color();
 const WTH_WATER_MATS = [wtrRiverMat, wtrLakeMat];
-const WTH_WET_MATS = ['roof', 'roofRed', 'plaster', 'plasterWarm', 'timber', 'timberDark', 'timberLight', 'stone', 'stoneDark', 'church', 'path'].map(k => ({ m: VLG_M[k], rough: VLG_M[k].roughness, col: VLG_M[k].color.clone() }));
+const WTH_WET_MATS = ['roof', 'roofRed', 'plaster', 'plasterWarm', 'timber', 'timberDark', 'timberLight', 'stone', 'stoneDark', 'church', 'path', 'plaza'].map(k => ({ m: VLG_M[k], rough: VLG_M[k].roughness, col: VLG_M[k].color.clone() }));
 // rain puddles: glossy rippling sheets that appear on the square, paths and meadow while it rains
 const wthPuddleMat = new THREE.ShaderMaterial({
   uniforms: { uTime: { value: 0 }, uOpacity: { value: 0 }, uSky: { value: new THREE.Color(0xbcd9ff) }, uFog: { value: new THREE.Color(0xbcd6ea) } },
@@ -3132,6 +3285,7 @@ wthSnow.frustumCulled = false;
 wthSnow.visible = false;
 wthSnow.renderOrder = 6;
 scene.add(wthSnow);
+wtrReflSkip.push(wthRain, wthSnow);
 
 function wthWrap(v) {
   v = v % 72;
@@ -3559,6 +3713,56 @@ registerUpdate((s) => {
   }
 });
 
+// >>> VILLAGE NIGHT LIGHTS SECTION <<<
+// ---------------------------------------------------------------------------
+// Warm artificial lights for dusk & night: point lights at the lantern heads and in front
+// of the lit windows / church door, plus two soft area lights (RectAreaLight) for diffuse washes
+// ---------------------------------------------------------------------------
+RectAreaLightUniformsLib.init();
+const vlgLampLights = [];
+const vlgWinLights = [];
+const vlgAreaLights = [];
+{
+  // lantern heads: warm pools of light on the paths, walls and square
+  const lampDefs = [[46.4, 41.2], [53.8, 42.2], [45.4, 49.4], [54.6, 50.2], [32.2, 41.6], [41.2, 44.2]];
+  for (const [lx, lz] of lampDefs) {
+    const gy = terrainHeight(lx, lz);
+    const pl = new THREE.PointLight(0xffc36b, 0, 22, 2);
+    pl.position.set(lx, gy + 3.15, lz);
+    scene.add(pl);
+    vlgLampLights.push(pl);
+  }
+  // window / door spill lights just outside the facades
+  const winDefs = [
+    [41.8, 21.8, 39.1], [47.0, 21.8, 56.9], [56.8, 21.8, 56.6],
+    [63.2, 21.8, 49.0], [62.5, 21.8, 39.8], [46.9, 21.8, 34.4],
+    [58.0, 21.9, 42.6],
+  ];
+  for (const [wx, wy, wz] of winDefs) {
+    const pl = new THREE.PointLight(0xffb75e, 0, 11, 2);
+    pl.position.set(wx, wy, wz);
+    scene.add(pl);
+    vlgWinLights.push(pl);
+  }
+  // area lights: soft warm wash on the church facade and over the square
+  const a1 = new THREE.RectAreaLight(0xffbe6e, 0, 4.4, 7.0);
+  a1.position.set(58, 25.0, 42.7);
+  a1.lookAt(58, 23.0, 40);
+  scene.add(a1);
+  vlgAreaLights.push({ l: a1, base: 10 });
+  const a2 = new THREE.RectAreaLight(0xffc070, 0, 13, 13);
+  a2.position.set(50, 26.0, 45);
+  a2.lookAt(50, 16, 45);
+  scene.add(a2);
+  vlgAreaLights.push({ l: a2, base: 6 });
+}
+registerUpdate((s) => {
+  const nf = (s.env && s.env.nightFactor) || 0;
+  const glow = smoothstep(0.15, 0.85, nf);
+  for (let i = 0; i < vlgLampLights.length; i++) vlgLampLights[i].intensity = 26 * glow;
+  for (let i = 0; i < vlgWinLights.length; i++) vlgWinLights[i].intensity = 7 * glow;
+  for (let i = 0; i < vlgAreaLights.length; i++) vlgAreaLights[i].l.intensity = vlgAreaLights[i].base * glow;
+});
 </script>
 </body>
 </html>
