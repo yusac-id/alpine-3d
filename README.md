@@ -25,11 +25,13 @@ Then open http://localhost:8000. An internet connection is required: Three.js an
 
 ## What's in the scene
 
-- **Twin-summit ridged-noise massif** with distant ridge bands
-- **Alpine lake** in a cirque, with a **waterfall** (plume mist) and a **glacial river** using a custom shader (flow noise, fresnel sky reflection, sun glints, bank foam, upstream rapids)
+- **Twin-summit ridged-noise massif** with distant ridge bands, slope/altitude splatting (rock strata + fissure streaks, snow, gravel), procedural grain detail + **normal and roughness maps**, and forest-floor darkening / dirt patches on the valley meadows
+- **Alpine lake** in a cirque, with a **waterfall** (plume mist) and a **glacial river** using a custom shader (layered flow noise, ripple normals, depth-tinted turquoise water, fresnel **planar mirror reflection** for the lake and an environment-cube reflection for the river, sun sparkle, soft bank foam, upstream rapids)
 - **Village terrace**: 7 chalets, a church with tower/spire/clock, an arched wooden footbridge, gravel paths, a square with fountain, lamp posts, pasture fence, chimney smoke
 - **Instanced vegetation**: ~950 pines, 90 broadleaf trees, 180 bushes, 170 boulders, 2200 grass tufts, 700 wildflowers
-- **Atmosphere**: soft translucent drifting clouds (puffy cumulus, flat stratus banks, high feathery cirrus), circling birds, 900 stars, moon disc, motes/fireflies, and a procedural nature soundscape (breeze, river, waterfall rumble, birdsong) via the Sound button; occasional wind gusts sway the trees and grass, blow leaves across the valley and speed up the clouds; weather switches between clear, rain and snow
+- **Atmosphere**: soft translucent drifting clouds (puffy cumulus, flat stratus banks, high feathery cirrus), warm sun-glow halo at low sun, circling birds, 900 stars, textured moon + graded halo, motes/fireflies, and a procedural nature soundscape (breeze, river, waterfall rumble, birdsong) via the Sound button; occasional wind gusts sway the trees and grass, blow leaves across the valley and speed up the clouds; weather switches between clear, rain and snow (snow settles on roofs and trees, rain adds wet sheen, puddles and hiss)
+- **Living valley**: grazing cows, a sheep flock, rabbits (hop bursts and rest), ducks on the lake, and soft contact-shadow discs grounding the trees and bushes
+- **Lighting & post**: ACES tone mapping, PCF soft shadows, hemisphere + moon lights, warm night point lights and RectAreaLights in the village, PMREM-filtered wet-surface reflections; EffectComposer with subtle bloom, split-tone grade + vignette and SMAA antialiasing
 - **4-way time-of-day blending**
 
 ## URL parameters
@@ -47,4 +49,5 @@ Then open http://localhost:8000. An internet connection is required: Three.js an
 
 - Deterministic static scene: seeded PRNGs generate the same terrain, village and vegetation on every load (gust timing, birdsong and the audio noise buffer use Math.random at runtime).
 - WebGL2 is required; a fallback message is shown otherwise.
-- Debug handle: `window.__alpine = { state, setTimeOfDay, renderer, scene, camera, controls, THREE }`.
+- Debug handle: `window.__alpine = { state, setTimeOfDay, renderer, scene, camera, controls, THREE }`; post FX: `window.__alpenPost = { composer, bloom, grade, smaa, resize }`.
+- Performance: instanced vegetation, single merged terrain mesh, pixel ratio capped at 2, 2048 shadow map, 1024×512 planar reflection target, HalfFloat MSAA composer target + SMAA.
